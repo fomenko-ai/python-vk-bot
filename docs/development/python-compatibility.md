@@ -5,8 +5,9 @@
 and other Python implementations have not been verified. The default contributor
 interpreter remains Python 3.14.
 
-The library installs, imports and passes all 498 regression tests on the checked
-3.9–3.14 interpreters. Before the media API transfer, both base wheel installation and sdist installation with the
+Before the public processor transfer, the library installed, imported and passed
+all 498 regression tests on the checked 3.9–3.14 interpreters. Current production-stage
+results include failures pending test adaptation; see the verification log. Before the media API transfer, both base wheel installation and sdist installation with the
 Callback extra were also checked in clean Python 3.9 consumer environments.
 See [exact results and reproduction commands](verification.md).
 
@@ -14,6 +15,21 @@ Current installation, runtime choices and verification commands come first.
 Transfer records and source reviews follow from newest to oldest; dates retain
 the scope of their original checks. Undated media history precedes the baseline
 source review and does not imply a fresh verification.
+
+## Public update processor transfer (2026-12-26, production stage)
+
+Source: main `112f4734bc9842d6ac6e8a7e242d5c78b25dee5a`; target base `a28a8cd`.
+The public processor, bounded admission, producer quiescence, lifecycle behavior and
+shared documentation are transferred. Annotations, unslotted dataclasses, lazy
+asyncio primitives, explicit generator cleanup and private queue closing preserve
+Python 3.9 compatibility. Grouped cleanup failures use exceptiongroup>=1.3,<2 on
+Python <3.11, with the built-in class on newer versions. The dev group also installs
+the backport for type checking the Python 3.9 target from the contributor interpreter.
+HTTPX and branch-specific dependencies remain in place. At the user’s request,
+package version 0.9.0 and changelog date 2026-12-26 identify this transfer. Main-only
+verification history and release version 0.10.0 are excluded. Tests remain unchanged pending approval of the transferred main code.
+See [verification](verification.md) for current check results and limitations.
+No target commit is created; the user will commit the visible working-tree changes.
 
 ## Installation
 

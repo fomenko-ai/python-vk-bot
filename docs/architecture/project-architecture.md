@@ -1,9 +1,12 @@
 # Project architecture
 
-Status: implemented compatibility branch with regression verification on Python 3.9–3.14.
+Status: compatibility branch targeting Python 3.9–3.14; processor regression
+adaptations await approval. Earlier regression results remain historical.
 Live media operations remain unverified.
 
-Unified event additions and portable cleanup have regression coverage on Python 3.9–3.14.
+Public processor and lifecycle changes are transferred for Python 3.9–3.14.
+Validation results and pending regression adaptations are recorded in the
+[verification log](../development/verification.md).
 
 ## Design goals
 
@@ -31,7 +34,8 @@ python_vk_bot/
     events.py       event envelope, typed views and raw object access
     donut.py        subscription event names and shared typed object view
   long_poll.py      session acquisition, cursor and recovery
-  application.py    lifecycle, managed tasks, queued serial dispatch and duplicate cache
+  application.py    lifecycle, managed tasks, dispatch ownership and duplicate completion
+  update_processor.py public scheduling protocol, immutable event description and stats
   queues.py         bounded producer interface and private completion records
   context.py        user, peer and application data
   handlers.py       generic/type/message/message-event/command/Donut handlers
@@ -49,7 +53,9 @@ flowchart LR
     CB[Callback: authenticate] --> U
     U --> Q[Application queue]
     R[Internal Python objects] --> Q
-    Q --> A[Application: serial dispatch and VK deduplication]
+    Q --> A[Application: bounded tasks and VK deduplication]
+    A --> P[Optional user processor]
+    P -->|dispatch callback| A
     A --> H[Handler and Context]
     H --> B[Bot]
     B --> T[HTTPTransport]
@@ -67,9 +73,10 @@ An HTTPX logging filter removes URL query strings from HTTPX's standard request 
 records, including unrelated HTTPX query strings in the same process. This prevents
 Long Poll keys appearing in INFO logs. Custom transports/hooks must follow the same policy.
 
-Application.initialize initializes Bot and invokes post_init. start starts the consumer
-and enables intake. stop rejects new intake/tasks, interrupts idle polling, and drains
-active dispatch, managed tasks and accepted events. shutdown invokes post_stop once while
+Application.initialize initializes Bot and the optional processor, then invokes post_init. start starts the consumer
+and enables intake. stop rejects external intake/new tasks, interrupts idle polling,
+invokes pre_stop, closes all admission in finally, and drains managed tasks and accepted
+events. shutdown releases the processor and invokes post_stop once while
 Bot is available, closes Bot's resources and invokes post_shutdown. An async context manager
 combines these operations. run_polling is awaitable and owns this lifecycle but never
 creates/closes the caller's event loop. Nested contexts are rejected. A handler may call
@@ -86,7 +93,8 @@ by the caller or the Application instance is discarded.
 
 All process_update calls enqueue events and await completion receipts, including concurrent
 Callback requests. update_queue also accepts internal Python objects. One consumer processes
-events in insertion order. Numeric groups run in ascending order; only the first matching handler
+events in insertion order by default. A custom UpdateProcessor schedules bounded,
+independent dispatch tasks. Numeric groups run in ascending order; only the first matching handler
 in each group runs. Generic Handler supports unmodeled events. Filters are synchronous,
 short predicates. Regex uses search; commands match an explicit /command token, without
 Telegram-specific mentions. A message with geo is still a message; use filters.LOCATION.
@@ -105,8 +113,9 @@ keyed by from_id/user_id, peer_data by peer_id, and bot_data is shared. Missing 
 receive temporary empty dictionaries. State is process-local,
 not persistent, and does not have an eviction policy. Handlers may implement simple
 conversation levels in these dictionaries. No ConversationHandler or storage backend is
-claimed. Serial dispatch protects these maps only inside awaited handlers/error callbacks,
-not background computations. Internal events can explicitly select scopes via user_id/peer_id
+claimed. Default serial dispatch protects these maps inside awaited handlers/error
+callbacks, not background computations. Custom scheduling requires application-defined
+synchronization for shared state across concurrent dialogs. Internal events can explicitly select scopes via user_id/peer_id
 queue arguments; otherwise their dictionaries are temporary and empty.
 
 Errors invoke registered error callbacks with Context.error. Awaited process_update calls
@@ -120,14 +129,15 @@ ownership, cancellation, complete lifecycle ordering and public API stability.
 
 ## Delivery, backpressure and retries
 
-Long Poll fetches a batch, validates it and advances ts before serial dispatch. A failed
+Long Poll fetches a batch, validates it and advances ts before dispatch. A failed
 handler is reported and skipped; its partial side effects are not automatically replayed.
 Cancellation/crash during a batch can lose remaining events: the cursor is not durable.
 Malformed batches fail before cursor advancement. failed=1 reports lost server history;
 failed=2 preserves the cursor while refreshing credentials; failed=3 resets it. Polling
 retries transient network/HTTP failures and VK throttling with local capped backoff.
-Polling is paused while handlers execute, providing natural backpressure with at most
-one received batch in memory. Slow handlers may exhaust VK's retained history.
+Sequential mode pauses polling while handlers execute. Custom-processor mode pauses
+only for admission capacity. The current received batch remains transport-owned; the
+in-flight limit applies to accepted events, not unaccepted events in that batch. Slow handlers may exhaust VK's retained history.
 
 Callback checks the group and constant-time secret comparison before dispatch. Confirmation
 returns the configured string; unknown valid event types may be handled generically.
@@ -137,7 +147,7 @@ server, routing exposure and TLS remain deployment responsibilities. These resou
 defaults are local policy, not VK limits. Use one delivery mode per Application instance.
 
 The duplicate cache remembers a bounded number of successfully dispatched event IDs for
-the application's one group. Concurrent duplicates serialize and are acknowledged without
+the application's one group. Concurrent duplicates await original completion and are acknowledged without
 reprocessing. Failed or cancelled events are not cached: Callback retries can repeat a
 handler's already completed side effects. Eviction/restarts/multiple processes also permit
 duplicates. There is no exactly-once guarantee. Applications needing stronger guarantees

@@ -26,6 +26,7 @@ The Callback example uses its own HTTP delivery setup instead.
 | [interactive_map.py](interactive_map.py) | Photo upload and replacement with inline navigation | `message_new`, `message_event` |
 | [callback.py](callback.py) | A Callback API receiver using an ASGI factory | `message_new` |
 | [donut_subscriptions.py](donut_subscriptions.py) | Typed Donut notifications and a private `/donut` command | Five `donut_subscription_*` events and `message_new` |
+| [dialog_processor.py](dialog_processor.py) | FIFO per dialog, round-robin scheduling and bounded concurrency through UpdateProcessor | `message_new` |
 | [background_result.py](background_result.py) | Managed computation, TypeHandler and event dispatch stopping | `message_new` |
 
 ## Echo bot
@@ -134,4 +135,30 @@ Application with a mocked Bot for offline verification.
 
 The background coroutine never changes shared state directly. Queue admission does not
 persist the job; restarts can lose it. Finite tasks are awaited on shutdown with the
-consumer still active. See [queue and lifecycle contracts](../docs/development/event-processing.md).
+consumer still active, but results not yet admitted when stop closes admission cannot
+be published. Applications requiring final result publication during shutdown should
+quiesce their producers in `pre_stop` before admission closes. See [queue and lifecycle contracts](../docs/development/event-processing.md).
+
+## Dialog scheduling
+
+```bash
+uv run python examples/dialog_processor.py
+```
+
+Send messages to the community from different dialogs. The bot echoes each message.
+`DialogProcessor` implements the public `UpdateProcessor` protocol and connects through
+`Application(..., update_processor=DialogProcessor())`.
+
+Events within one dialog run in FIFO order. Ready dialogs are selected in round-robin
+order, with at most eight active dialogs by default. Waiting events in an active dialog
+do not occupy additional execution slots, so other ready dialogs can start. Change
+`max_active_dialogs` when constructing the processor to adjust its execution limit.
+
+The example groups events by `peer_id`, falls back to `user_id`, and treats events without
+either scope independently. These keys are application policy. SDK admission separately
+limits all accepted unfinished events with `max_in_flight_updates=256`; moving an event
+into the processor does not release that capacity.
+
+Shared `bot_data` and user state accessed from different dialogs still require application
+synchronization. Queues are in memory, and running the script uses live VK for polling and
+replies. See [the processor and lifecycle contracts](../docs/development/event-processing.md).

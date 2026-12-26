@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Optional
 
+from .update_processor import ProcessingStats
+
 if TYPE_CHECKING:
     from .application import Application
 
@@ -15,7 +17,7 @@ class _QueueClosed(Exception):
     """Private signal: the closed queue has drained."""
 
 
-@dataclass
+@dataclass(eq=False)
 class _QueueItem:
     event: object
     user_id: Optional[int] = None
@@ -24,6 +26,14 @@ class _QueueItem:
     receipt: Optional[asyncio.Future[bool]] = field(default=None, repr=False)
     task: Optional[asyncio.Task[bool]] = field(default=None, repr=False)
     cancelled: bool = False
+    received_at: float = 0.0
+    active: bool = False
+    finished: bool = False
+    removed: bool = False
+    dispatch_cancel_requested: bool = False
+    completion: Optional[asyncio.Future[bool]] = field(default=None, repr=False)
+    original: Optional[asyncio.Future[bool]] = field(default=None, repr=False)
+    dispatch_task: Optional[asyncio.Task[bool]] = field(default=None, repr=False)
 
 
 class UpdateQueue:
@@ -40,11 +50,12 @@ class UpdateQueue:
         self._application = application
         self._maxsize = maxsize
         self._closed = False
+        self._pending = 0
+        self._active = 0
 
     @cached_property
     def _queue(self) -> asyncio.Queue[_QueueItem]:
-        queue = asyncio.Queue[_QueueItem](self._maxsize)
-        return queue
+        return asyncio.Queue[_QueueItem](self._maxsize)
 
     @cached_property
     def _space(self) -> asyncio.Event:
@@ -59,13 +70,53 @@ class UpdateQueue:
         return self._maxsize
 
     def qsize(self) -> int:
-        return self._queue.qsize() if "_queue" in self.__dict__ else 0
+        return self._pending
 
     def empty(self) -> bool:
-        return self.qsize() == 0
+        return self._pending == 0
 
     def full(self) -> bool:
-        return self.qsize() >= self.maxsize
+        return (
+            self._pending >= self.maxsize
+            or self._pending + self._active >= self._application.max_in_flight_updates
+        )
+
+    def _stats(self) -> ProcessingStats:
+        return ProcessingStats(self._pending, self._active)
+
+    def _activate(self, item: _QueueItem) -> None:
+        item.active = True
+        self._pending -= 1
+        self._active += 1
+        self._space.set()
+
+    def _finish(self, item: _QueueItem) -> None:
+        if item.finished:
+            return
+        item.finished = True
+        if item.active:
+            self._active -= 1
+        else:
+            self._pending -= 1
+        if not item.removed:
+            self._queue.task_done()
+        self._space.set()
+
+    def _remove(self, item: _QueueItem) -> bool:
+        # Only admission's bounded FIFO is scanned; no await can interleave here.
+        retained: list[_QueueItem] = []
+        found = False
+        while not self._queue.empty():
+            queued = self._queue.get_nowait()
+            self._queue.task_done()
+            if queued is item:
+                found = True
+            else:
+                retained.append(queued)
+        for queued in retained:
+            self._queue.put_nowait(queued)
+        item.removed = found
+        return found
 
     async def put(
         self, update: object, *, user_id: Optional[int] = None, peer_id: Optional[int] = None
@@ -81,7 +132,11 @@ class UpdateQueue:
 
     def _put_nowait(self, item: _QueueItem) -> None:
         self._application._check_enqueue(self, item)
+        if self.full():
+            raise asyncio.QueueFull
+        self._application._accepted(item)
         self._queue.put_nowait(item)
+        self._pending += 1
         self._available.set()
 
     async def _put(self, item: _QueueItem) -> None:
@@ -90,7 +145,7 @@ class UpdateQueue:
                 self._put_nowait(item)
                 return
             except asyncio.QueueFull:
-                if self._application._processing_task is asyncio.current_task():
+                if self._application._in_processing():
                     raise
                 self._space.clear()
                 await self._space.wait()
@@ -99,14 +154,11 @@ class UpdateQueue:
         while True:
             self._available.clear()
             try:
-                item = self._queue.get_nowait()
+                return self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 if self._closed:
                     raise _QueueClosed from None
                 await self._available.wait()
-            else:
-                self._space.set()
-                return item
 
     def _close(self) -> None:
         self._closed = True

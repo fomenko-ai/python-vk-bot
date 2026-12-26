@@ -1,6 +1,6 @@
 # 0004: One serial event queue with transport completion receipts
 
-Status: accepted
+Status: superseded by [0006](0006-public-update-processor.md)
 Date: 2026-11-03
 Task: ptb-mechanisms
 

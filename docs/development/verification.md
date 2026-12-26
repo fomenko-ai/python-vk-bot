@@ -1,5 +1,47 @@
 # Verification
 
+## Public update processor transfer (2026-12-26, production stage)
+
+Source: main `112f4734bc9842d6ac6e8a7e242d5c78b25dee5a`; target: compat/py39
+base `a28a8cd`. Changes are in the visible working tree; no target commit exists.
+The user approved the transfer architecture and conditional exceptiongroup dependency.
+Production, public exports, dialog example, shared architecture/lifecycle documentation
+and changelog entries are transferred. HTTPX and branch-specific dependencies are
+preserved. The user subsequently approved version 0.9.0 and changelog date 2026-12-26.
+Main-only verification history and version 0.10.0 are excluded.
+See [compatibility adaptations](python-compatibility.md#public-update-processor-transfer-2026-12-26-production-stage).
+
+| Check | Result |
+| --- | --- |
+| `uv lock` | Passed; retained resolved package versions |
+| `uv sync --locked --all-extras` | Passed on Python 3.14.4 |
+| `uv run --no-sync ruff check .` | Passed |
+| `uv run --no-sync ruff format --check .` | Passed, 82 files |
+| `uv run --no-sync ty check` | Passed, configured Python 3.9 target |
+| `uv run --no-sync pytest --strict-markers -q` | Failed: 487 passed, 11 failed on Python 3.14.4 |
+| `run_python_compatibility.sh` | Passed, 24 package sources on Python 3.9.25, 3.10.20, 3.11.15, 3.12.13, 3.13.14 and 3.14.4 |
+| `run_runtime_compatibility.sh` | Failed; existing regressions require adaptation before runtime support can be revalidated |
+| `git diff --check` | Passed |
+
+Ten failures concern intentional changes already reflected in the source commit's test
+updates: grouped cleanup failures, restart after stop, pre_stop producer quiescence,
+background result publication and removal of cancelled pending Callback requests.
+The additional compatibility-only failure injects items directly into the private FIFO
+without admission accounting, then expects public full() to observe them. It must be
+adapted to exercise private draining without bypassing the new accounting assumptions.
+No production change is proposed to accommodate that obsolete test setup.
+Tests are untouched: source regression transfers and the private-FIFO test adaptation
+await approval of the concrete transferred production code under AGENTS.md.
+No complete processor regression coverage or successful runtime matrix is claimed.
+
+After the metadata update to 0.9.0, uv lock, locked all-extras sync, Ruff lint,
+format check, ty and git diff --check passed again. Tests and the interpreter
+matrix were not repeated for metadata-only changes; the failures above remain
+unresolved pending test adaptation approval. No publication is claimed.
+
+No live VK calls, packaging builds, commit, push, tag or publication. Sandbox cache
+restrictions required elevated uv commands. No dependency metadata was copied from main.
+
 ## HTTP transport safeguards and migration skill transfer (2026-11-26)
 
 Target: compat/py39, base `1074000`. Sources:
