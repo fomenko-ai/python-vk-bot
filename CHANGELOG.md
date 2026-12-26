@@ -4,6 +4,24 @@ All notable changes will be documented here, following Keep a Changelog.
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-26
+
+### Added
+
+- Pluggable `UpdateProcessor`, immutable `UpdateDispatch` and `ProcessingStats`, and
+  a round-robin dialog-scheduling example. Custom processors allow independent events
+  to run concurrently while SDK admission remains bounded.
+- `Application(pre_stop=...)` hook to stop internal producers before draining.
+- Restart with `start()` after successful `stop()`, retaining processor initialization.
+
+### Changed
+
+- **Breaking:** `max_in_flight_updates=256` limits pending plus active events in both
+  modes; one active event leaves room for at most 255 pending by default.
+- **Breaking:** all admission closes after `pre_stop`, including publication from managed
+  task cleanup. Independent cleanup failures propagate in `BaseExceptionGroup`.
+  See [migration guidance](docs/development/event-processing.md#migration).
+
 ## 0.9.0 - 2026-11-26
 
 ### Changed

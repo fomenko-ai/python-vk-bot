@@ -4,7 +4,7 @@ import httpx2
 import pytest
 
 from examples import background_result
-from python_vk_bot import Application, Bot, Context, Handler, Update
+from python_vk_bot import Application, Bot, Context, Handler, TypeHandler, Update
 
 from .helpers import MockAPI, connection, event, form
 
@@ -14,12 +14,21 @@ async def test_background_example_dispatches_and_drains_result_without_network(
     application: Application, api: MockAPI, text: str
 ) -> None:
     skipped: list[str] = []
+    delivered = asyncio.Event()
+
+    async def result_delivered(
+        result: background_result.BackgroundResult, context: Context
+    ) -> None:
+        delivered.set()
 
     async def later(update: Update, context: Context) -> None:
         skipped.append(update.event_id)
 
     background_result.configure(application)
     application.add_handler(Handler(later), group=1)
+    application.add_handler(
+        TypeHandler(background_result.BackgroundResult, result_delivered), group=1
+    )
     api.add({"response": 10})
     api.add({"response": 11})
     update = Update.from_dict(event(text=f"/background {text}", peer_id=7))
@@ -28,6 +37,7 @@ async def test_background_example_dispatches_and_drains_result_without_network(
         assert await application.process_update(update)
         assert not await application.process_update(update)
         assert len(api.requests) == 1
+        await delivered.wait()
     assert skipped == []
     assert [request.url.path for request in api.requests] == ["/method/messages.send"] * 2
     assert [form(request)["message"] for request in api.requests] == [

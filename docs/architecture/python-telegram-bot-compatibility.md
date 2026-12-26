@@ -19,12 +19,31 @@ not a new verification of every linked source.
 | Error handlers | Application.add_error_handler | Partial | Error callback receives Context.error; failure still propagates |
 | ConversationHandler | None | Deferred | Application state can implement simple levels |
 | ApplicationBuilder | None | Deferred | Direct construction is sufficient |
+| BaseUpdateProcessor | UpdateProcessor | Responsibility | Deferred dispatch callable; SDK bounds admission separately |
 | Explicit Bot / ApplicationBuilder configuration | BotSettings plus explicit constructors | Deliberate extension | Optional use of environment-backed settings, not a builder |
 
 Callback API is HTTP event delivery, distinct from an interactive message_event. Long
 Poll and Callback feed the same validated update/dispatch pipeline but have different
 acknowledgement and resource semantics. No Telegram transport, permission, keyboard,
 or message identifier assumptions are copied. No PTB implementation code is copied.
+
+## Public update processor
+
+Reviewed on **2026-12-26** against stable **PTB 22.8**, identified by the
+[stable BaseUpdateProcessor documentation](https://docs.python-telegram-bot.org/en/stable/telegram.ext.baseupdateprocessor.html)
+and [Application documentation](https://docs.python-telegram-bot.org/en/stable/telegram.ext.application.html).
+UpdateProcessor follows the separation between application ownership and pluggable event
+scheduling, including initialize/shutdown. It is a structural protocol accepting an immutable
+UpdateDispatch and a deferred dispatch callable. PTB accepts an awaitable and places a
+semaphore around do_process_update. Here total admission is bounded by Application before
+creating tasks; no SDK execution semaphore can consume dialog slots before user scheduling.
+VK peers, internal-object scopes, completion receipts and Callback acknowledgement remain
+native contracts. pre_stop is an Application hook for producer quiescence before draining;
+post_stop remains at shutdown. These are deliberate lifecycle semantics, not PTB API aliases.
+See [decision 0006](../decisions/0006-public-update-processor.md) and
+[current contracts and migration](../development/event-processing.md).
+These additions have focused network-free regression coverage; see the
+[verification log](../development/verification.md#public-update-processor-version-0100-2026-12-26).
 
 ## HTTPX2 transport
 
@@ -151,7 +170,7 @@ Rechecked on **2026-11-03** against stable **PTB 22.8**, confirmed by
 - [Tagged Application source](https://github.com/python-telegram-bot/python-telegram-bot/blob/v22.8/src/telegram/ext/_application.py)
 
 The user selected a unified FIFO for VK events, internal Python objects and managed-task
-error callbacks. The implementation has focused network-free regression coverage.
+error callbacks. This historical reference is extended by decision 0006 above.
 See [decision 0004](../decisions/0004-unified-event-queue.md),
 [current contracts](../development/event-processing.md) and [verification](../development/verification.md).
 

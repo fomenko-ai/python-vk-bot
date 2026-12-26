@@ -281,7 +281,8 @@ async def test_http_timeout_while_queued_or_waiting_for_capacity_is_retryable(
             response = await client.post("/callback", json=authenticated_event())
             assert response.status_code == 503
             assert calls == []
-            assert application.update_queue.full()
+            assert application.update_queue.full() is before_admission
+            assert application.processing_stats.in_flight == (2 if before_admission else 1)
             forbidden = await client.post(
                 "/callback", json={**authenticated_event(), "secret": "wrong"}
             )

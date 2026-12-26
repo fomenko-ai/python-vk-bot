@@ -309,8 +309,12 @@ async def test_waiting_producer_wakes_on_capacity_or_stop(bot: Bot, stopping: bo
 
 
 async def test_finite_task_publishes_during_stop_before_consumer_exits(
-    application: Application,
+    bot: Bot,
 ) -> None:
+    async def pre_stop(application: Application) -> None:
+        await task
+
+    application = Application(bot, 42, pre_stop=pre_stop)
     entered, release = asyncio.Event(), asyncio.Event()
     seen: list[Result] = []
 
@@ -322,8 +326,6 @@ async def test_finite_task_publishes_during_stop_before_consumer_exits(
 
     async def handler(result: Result, context: Context) -> None:
         seen.append(result)
-        with pytest.raises(LifecycleError, match="not running"):
-            await application.update_queue.put(Result("too late"))
 
     application.add_handler(TypeHandler(Result, handler))
     before = asyncio.all_tasks()
@@ -340,12 +342,19 @@ async def test_finite_task_publishes_during_stop_before_consumer_exits(
         await stop
         assert task.result() == 42
         assert seen == [Result("finished")]
+        with pytest.raises(LifecycleError):
+            await application.update_queue.put(Result("too late"))
     assert asyncio.all_tasks() == before
 
 
 async def test_worker_cancellation_drains_final_result_and_does_not_report_error(
-    application: Application,
+    bot: Bot,
 ) -> None:
+    async def pre_stop(application: Application) -> None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    application = Application(bot, 42, pre_stop=pre_stop)
     entered, cleaned = asyncio.Event(), asyncio.Event()
     seen: list[str] = []
     errors: list[Exception | None] = []
@@ -511,7 +520,10 @@ async def test_active_handler_can_publish_after_requesting_stop(application: App
 
 
 async def test_managed_producer_waiting_for_capacity_finishes_during_stop(bot: Bot) -> None:
-    application = Application(bot, 42, update_queue_size=1)
+    async def pre_stop(application: Application) -> None:
+        await task
+
+    application = Application(bot, 42, update_queue_size=1, pre_stop=pre_stop)
     entered, release, producing = asyncio.Event(), asyncio.Event(), asyncio.Event()
     seen: list[str] = []
 

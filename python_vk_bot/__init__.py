@@ -39,6 +39,7 @@ from .models import (
 )
 from .queues import UpdateQueue
 from .settings import BotSettings
+from .update_processor import ProcessingStats, UpdateDispatch, UpdateProcessor
 
 __all__ = [
     "Application",
@@ -68,10 +69,13 @@ __all__ = [
     "MessageSendResult",
     "OpenLinkButton",
     "PhotoAttachment",
+    "ProcessingStats",
     "ShowSnackbar",
     "TextButton",
     "TypeHandler",
     "Update",
+    "UpdateDispatch",
+    "UpdateProcessor",
     "UpdateQueue",
     "User",
     "VideoAttachment",

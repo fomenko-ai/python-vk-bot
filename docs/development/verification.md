@@ -1,5 +1,55 @@
 # Verification
 
+## Public update processor, version 0.10.0 (2026-12-26)
+
+The user approved the module architecture, the detailed scheduling/lifecycle contract,
+then the production implementation before authorizing test changes. Version **0.10.0**
+and changelog date **2026-12-26** were separately approved; publication was not performed.
+Verification used CPython **3.14.4** and the existing optional Callback dependencies.
+
+Added **47 regression cases** in `test_update_processor.py` and
+`test_processor_lifecycle.py`, covering:
+
+- Default serial FIFO and total capacity; eager-processor bounds; pending capacity inside
+  a processor; successful admission timestamps and immutable descriptions/statistics.
+- Per-peer FIFO across VK and scoped internal events, independent dialog progress,
+  round-robin scheduling and active-dialog limits using the public example processor.
+- In-flight duplicate results/failures, retry after failure, duplicate-waiter cancellation,
+  pending-event cancellation and active cleanup under repeated owner cancellation.
+- Handler overload/recursion protection, error callbacks and ApplicationHandlerStop,
+  independent context variables and managed-task error origin scopes.
+- Callback completion acknowledgement; Long Poll progress before preceding completion,
+  handler-error isolation, bounded admission and closure of a blocked polling source.
+- Invalid processors that skip/repeat dispatch, suppress failure or return prematurely;
+  SDK cleanup of active dispatch and rejection of retained callbacks after completion.
+- pre_stop admission permissions, full-buffer producer wakeup, hook failure with drain,
+  concurrent/handler/managed-task stop, error grouping without duplicate identities,
+  cleanup-failure chaining to cancellation, failed initialization and repeated cancellation.
+- Supported stop/start reuse, processor reinitialization after shutdown, hook cardinality,
+  stale queue rejection and producer-resource availability through draining.
+
+Updated legacy assertions for the approved restart, error grouping and cancelled-queue
+contracts. Producer-drain tests now explicitly quiesce in pre_stop; the background-result
+example test awaits delivery before leaving the application context. Four existing test
+files changed. The 10 failures at the production-review checkpoint are resolved. No
+production code changes were needed during this regression stage.
+
+| Check | Result |
+| --- | --- |
+| `uv sync` | Passed |
+| `uv sync --locked --extra callback` | Passed |
+| `uv run ruff check .` | Passed |
+| `uv run ruff format --check .` | Passed, 87 files |
+| `uv run ty check` | Passed |
+| `uv run pytest --strict-markers -q` | Passed, 731 tests |
+| `git diff --check` | Passed |
+
+Unit fixtures prohibit live sockets and DNS. Long Poll/Callback tests use synthetic events,
+mock transports and controlled synchronization. No live VK calls, external services,
+other Python-version checks, release publication, commits or compatibility-branch transfer
+were performed. Cooperative cancellation remains required for application code. See
+[event processing and migration](event-processing.md).
+
 ## HTTPX2 migration, version 0.9.0 (2026-11-26)
 
 The user approved the architecture, then the implemented production changes before

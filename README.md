@@ -48,6 +48,7 @@ See the [examples guide](examples/README.md) for setup, required events and run 
 | [Keyboards](examples/keyboards.py) | Text, callback, link and location buttons; typed snackbar answers and message editing |
 | [Interactive map](examples/interactive_map.py) | Generate, upload and replace a PNG using navigation buttons |
 | [Callback receiver](examples/callback.py) | Receive events through an ASGI application |
+| [Dialog processor](examples/dialog_processor.py) | FIFO per dialog and fair scheduling through the public processor API |
 | [Background result](examples/background_result.py) | Return a local calculation through the unified event queue |
 | [Donut subscriptions](examples/donut_subscriptions.py) | Receive five typed subscription events and inspect the latest notification |
 
@@ -88,7 +89,8 @@ uv run python examples/echo.py
 ```
 
 `run_polling()` is awaitable. Cancellation closes owned resources. Handlers run
-sequentially, with the first match in each numeric group. `Context` exposes `bot`,
+sequentially by default; `update_processor` enables custom scheduling between events.
+Within an event, the first match runs in each numeric group. `Context` exposes `bot`,
 `user_data`, `peer_data` and `bot_data`. Use `MessageEventHandler` for button events,
 `filters.LOCATION` for messages containing geo, and `CommandHandler` for `/command` tokens.
 
@@ -307,11 +309,14 @@ existing VK message has not yet been verified with a live token; an explicitly e
 ## Background tasks and internal events
 
 Use `Application.create_task()` for background operations and `update_queue.put()` to
-return Python objects to the shared serial dispatcher. `TypeHandler` routes these results;
+return Python objects through the shared admission path. Dispatch is sequential by default;
+`update_processor` can schedule independent dialogs concurrently. `TypeHandler` routes these results;
 `ApplicationHandlerStop` skips later handler groups for the current event. See the
 [background-result example](examples/background_result.py).
 
-The application manages task completion and calls `post_stop` before closing Bot.
+The application bounds unfinished events with `max_in_flight_updates=256`. Use `pre_stop`
+to stop producers before admission closes; keep required resources open until `post_stop`,
+which runs after draining and before closing Bot.
 Queue capacity, state scopes, cancellation, workers and shutdown are described in the
 [event processing guide](docs/development/event-processing.md). The queue is in memory
 and does not preserve work across restarts.

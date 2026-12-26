@@ -401,24 +401,28 @@ async def test_failed_post_stop_still_closes_owned_bot_and_runs_post_shutdown_on
 
     monkeypatch.setattr("python_vk_bot.transport.httpx2.AsyncClient", factory)
     calls: list[str] = []
+    stop_error = failure("private-stop-error")
+    shutdown_error = RuntimeError("private-shutdown-error")
 
     async def stopped(application: Application) -> None:
         calls.append("post_stop")
         assert not client.is_closed
-        raise failure("private-stop-error")
+        raise stop_error
 
     async def shutdown(application: Application) -> None:
         calls.append("post_shutdown")
         assert client.is_closed
-        raise RuntimeError("private-shutdown-error")
+        raise shutdown_error
 
     application = Application(Bot("placeholder"), 42, post_stop=stopped, post_shutdown=shutdown)
     async with asyncio.timeout(2):
-        with pytest.raises(failure):
+        with pytest.raises(BaseExceptionGroup) as caught:
             async with application:
                 pass
-        with pytest.raises(failure):
+        assert caught.value.exceptions == (stop_error, shutdown_error)
+        with pytest.raises(BaseExceptionGroup) as repeated:
             await application.shutdown()
+        assert repeated.value is caught.value
     assert client.is_closed
     assert calls == ["post_stop", "post_shutdown"]
     assert "private-stop-error" not in caplog.text
@@ -511,7 +515,7 @@ async def test_repeated_shutdown_cancellation_waits_for_cleanup(bot: Bot, api: M
     assert asyncio.all_tasks() == before
 
 
-async def test_restart_requires_full_lifecycle_and_rejects_stale_queue(bot: Bot) -> None:
+async def test_restart_after_stop_and_full_shutdown_rejects_stale_queue(bot: Bot) -> None:
     calls: list[str] = []
     seen: list[str] = []
 
@@ -529,8 +533,11 @@ async def test_restart_requires_full_lifecycle_and_rejects_stale_queue(bot: Bot)
         await application.start()
         await application.process_update("first")
         await application.stop()
-        with pytest.raises(LifecycleError, match="Shut down"):
-            await application.start()
+        await application.start()
+        assert application.update_queue is not first_queue
+        with pytest.raises(LifecycleError):
+            first_queue.put_nowait("stale")
+        await application.process_update("restarted")
         with pytest.raises(LifecycleError, match="Register"):
             application.add_handler(TypeHandler(str, handler))
         assert calls == []
@@ -540,7 +547,7 @@ async def test_restart_requires_full_lifecycle_and_rejects_stale_queue(bot: Bot)
         with pytest.raises(LifecycleError):
             first_queue.put_nowait("stale")
         await application.process_update("second")
-    assert seen == ["first", "second"]
+    assert seen == ["first", "restarted", "second"]
     assert calls == ["stop", "stop"]
 
 

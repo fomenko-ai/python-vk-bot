@@ -1,10 +1,11 @@
-"""Serial queued dispatch, managed tasks, and explicit resource ownership."""
+"""Bounded event dispatch, managed tasks, and explicit resource ownership."""
 
 import asyncio
 import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import aclosing, suppress
+from contextvars import ContextVar
 from types import TracebackType
 from typing import Self
 
@@ -15,11 +16,33 @@ from .handlers import Handler, TypeHandler, _DispatchHandler
 from .long_poll import LongPoll
 from .models import Update
 from .queues import UpdateQueue, _QueueItem
+from .update_processor import ProcessingStats, UpdateDispatch, UpdateProcessor
 
 type ErrorCallback = Callable[[Update | None, Context], Awaitable[None]]
 type LifecycleHook = Callable[[Application], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
+_execution: ContextVar[tuple[Application, _QueueItem] | None] = ContextVar(
+    "vk_execution", default=None
+)
+_hook_context: ContextVar[Application | None] = ContextVar("vk_lifecycle_hook", default=None)
+
+
+def _failure(errors: list[BaseException]) -> BaseException | None:
+    unique: list[BaseException] = []
+
+    def collect(error: BaseException) -> None:
+        if isinstance(error, BaseExceptionGroup):
+            for child in error.exceptions:
+                collect(child)
+        elif not any(error is previous for previous in unique):
+            unique.append(error)
+
+    for error in errors:
+        collect(error)
+    if len(unique) == 1:
+        return unique[0]
+    return BaseExceptionGroup("Application cleanup failed", unique) if unique else None
 
 
 async def _await_owned[T](task: asyncio.Future[T]) -> T:
@@ -33,9 +56,8 @@ async def _await_owned[T](task: asyncio.Future[T]) -> T:
         except BaseException:
             break
     if interrupted:
-        if not task.cancelled():
-            task.exception()
-        raise asyncio.CancelledError
+        cause = None if task.cancelled() else task.exception()
+        raise asyncio.CancelledError from cause
     return task.result()
 
 
@@ -47,12 +69,21 @@ class Application:
         *,
         deduplication_size: int = 4096,
         update_queue_size: int = 256,
+        max_in_flight_updates: int = 256,
+        update_processor: UpdateProcessor | None = None,
+        pre_stop: LifecycleHook | None = None,
         post_init: LifecycleHook | None = None,
         post_stop: LifecycleHook | None = None,
         post_shutdown: LifecycleHook | None = None,
     ) -> None:
         if group_id <= 0 or deduplication_size < 0:
             raise ValueError("group_id must be positive and deduplication_size nonnegative")
+        if type(max_in_flight_updates) is not int or max_in_flight_updates <= 0:
+            raise ValueError("max_in_flight_updates must be a positive finite integer")
+        self._max_in_flight_updates = max_in_flight_updates
+        self._update_processor = update_processor
+        self._processor_initialized = False
+        self._pre_stop = pre_stop
         self.bot = bot
         self.group_id = group_id
         self.bot_data: dict[str, object] = {}
@@ -78,8 +109,10 @@ class Application:
         self._polling_waiting = False
         self._polling_cancel_requested = False
         self._consumer_task: asyncio.Task[None] | None = None
-        self._processing_task: asyncio.Task[bool] | None = None
-        self._finishing_handler: asyncio.Task[bool] | None = None
+        self._processing: set[asyncio.Task[bool]] = set()
+        self._stopping_items: set[_QueueItem] = set()
+        self._accepted_items: set[_QueueItem] = set()
+        self._in_progress: dict[str, asyncio.Future[bool]] = {}
         self._hook_task: asyncio.Task[object] | None = None
         self._stop_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -93,11 +126,30 @@ class Application:
         """The current run's producer interface; only Application consumes events."""
         return self._update_queue
 
+    @property
+    def max_in_flight_updates(self) -> int:
+        return self._max_in_flight_updates
+
+    @property
+    def update_processor(self) -> UpdateProcessor | None:
+        return self._update_processor
+
+    @property
+    def processing_stats(self) -> ProcessingStats:
+        """Return an immutable, consistent snapshot of accepted event counts."""
+        return self._update_queue._stats()
+
+    def _in_processing(self) -> bool:
+        if asyncio.current_task() in self._tasks:
+            return False
+        execution = _execution.get()
+        return execution is not None and execution[0] is self and not execution[1].finished
+
     def _check_lifecycle(self, *, stopping: bool = False) -> None:
         current = asyncio.current_task()
-        if current is self._hook_task:
+        if current is self._hook_task or _hook_context.get() is self:
             raise LifecycleError("Lifecycle hooks cannot recursively invoke lifecycle methods")
-        if not stopping and (current is self._processing_task or current in self._tasks):
+        if not stopping and (self._in_processing() or current in self._tasks):
             raise LifecycleError(
                 "Use stop() inside a handler or task; shutdown belongs to the owner"
             )
@@ -116,9 +168,11 @@ class Application:
         if hook is None:
             return
         self._hook_task = asyncio.current_task()
+        token = _hook_context.set(self)
         try:
             await hook(self)
         finally:
+            _hook_context.reset(token)
             self._hook_task = None
 
     async def initialize(self) -> None:
@@ -131,15 +185,44 @@ class Application:
                 return
             try:
                 await self.bot.initialize()
+                if self.update_processor is not None:
+                    self._processor_initialized = True
+                    await self.update_processor.initialize()
                 await self._call_hook(self._post_init)
-            except BaseException:
-                cleanup = asyncio.create_task(self.bot.shutdown(), name="vk-startup-cleanup")
+            except BaseException as original:
+                cleanup = asyncio.create_task(self._startup_cleanup(), name="vk-startup-cleanup")
                 try:
                     await _await_owned(cleanup)
+                except asyncio.CancelledError as cancellation:
+                    raise cancellation from _failure(
+                        [original, cancellation.__cause__]
+                        if cancellation.__cause__ is not None
+                        else [original]
+                    )
                 except BaseException as error:
-                    logger.error("Startup cleanup failed (%s)", type(error).__name__)
+                    if isinstance(original, asyncio.CancelledError):
+                        raise original from error
+                    raise BaseExceptionGroup(
+                        "Application initialization failed", [original, error]
+                    ) from None
                 raise
             self._initialized = True
+
+    async def _startup_cleanup(self) -> None:
+        errors: list[BaseException] = []
+        if self._processor_initialized and self.update_processor is not None:
+            self._processor_initialized = False
+            try:
+                await self.update_processor.shutdown()
+            except BaseException as error:
+                errors.append(error)
+        try:
+            await self.bot.shutdown()
+        except BaseException as error:
+            errors.append(error)
+        failure = _failure(errors)
+        if failure is not None:
+            raise failure
 
     async def start(self) -> None:
         self._check_lifecycle()
@@ -149,12 +232,15 @@ class Application:
             raise LifecycleError("Application shutdown is in progress")
         if self._running:
             return
-        if self._started:
-            raise LifecycleError("Shut down and initialize before starting another run")
+        if self._stop_task is not None:
+            if not self._stop_task.done():
+                raise LifecycleError("Previous stop is still in progress")
+            if self._stop_task.cancelled() or self._stop_task.exception() is not None:
+                raise LifecycleError("Shutdown is required after a failed stop")
         if self._update_queue._closed:
             self._update_queue = UpdateQueue(self, self._update_queue.maxsize)
         self._stop_task = None
-        self._finishing_handler = None
+        self._stopping_items.clear()
         self._queue_open = True
         self._running = True
         self._started = True
@@ -172,35 +258,52 @@ class Application:
             return
         if self._stop_task is None:
             self._running = False
-            self._finishing_handler = self._processing_task
+            self._stopping_items = {
+                item for item in self._accepted_items if item.active and not item.finished
+            }
             self._update_queue._space.set()
             self._stop_task = asyncio.create_task(self._stop(), name="vk-application-stop")
+            self._stop_task.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
         current = asyncio.current_task()
-        if current is self._processing_task or current in self._tasks:
+        if self._in_processing() or current in self._tasks:
             return
         await _await_owned(self._stop_task)
 
     async def _stop(self) -> None:
-        # Polling awaiting a receipt must finish it; cancelling it would cancel
-        # the active handler. Only interrupt polling that is acquiring updates.
+        errors: list[BaseException] = []
+        # Stop acquisition first. In serial mode an already submitted event still
+        # owns its receipt; cancelling polling must not cancel that accepted event.
         polling = self._polling_task
-        if polling is not None:
-            if not self._polling_waiting:
-                self._cancel_polling(polling)
-            await asyncio.gather(polling, return_exceptions=True)
-        if self._finishing_handler is not None:
-            await asyncio.gather(self._finishing_handler, return_exceptions=True)
+        if polling is not None and not self._polling_waiting:
+            self._cancel_polling(polling)
+        try:
+            await self._call_hook(self._pre_stop)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            self._queue_open = False
+            self._update_queue._close()
         tasks = tuple(self._tasks)
         for task in tasks:
             if self._tasks.get(task):
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self._queue_open = False
-        self._update_queue._close()
+        if polling is not None:
+            await asyncio.gather(polling, return_exceptions=True)
         if self._consumer_task is not None:
-            await self._consumer_task
-        self._finishing_handler = None
+            try:
+                await self._consumer_task
+            except BaseException as error:
+                errors.append(error)
+        if self._processing:
+            await asyncio.gather(*tuple(self._processing), return_exceptions=True)
+        self._stopping_items.clear()
+        failure = _failure(errors)
+        if failure is not None:
+            raise failure
 
     async def shutdown(self) -> None:
         """Drain, invoke post_stop once, close Bot, then invoke post_shutdown."""
@@ -218,38 +321,36 @@ class Application:
             initialized = self._initialized
         if not initialized:
             return
-        failure: BaseException | None = None
+        errors: list[BaseException] = []
         try:
             await self.stop()
         except BaseException as error:
-            failure = error
+            errors.append(error)
+        if self._processor_initialized and self.update_processor is not None:
+            self._processor_initialized = False
+            try:
+                await self.update_processor.shutdown()
+            except BaseException as error:
+                errors.append(error)
         if self._post_stop_pending:
             self._post_stop_pending = False
             try:
                 await self._call_hook(self._post_stop)
             except BaseException as error:
-                if failure is None:
-                    failure = error
-                else:
-                    logger.error("Post-stop hook failed (%s)", type(error).__name__)
+                errors.append(error)
         try:
             await self.bot.shutdown()
         except BaseException as error:
-            if failure is None:
-                failure = error
-            else:
-                logger.error("Bot shutdown failed (%s)", type(error).__name__)
+            errors.append(error)
         finally:
             self._initialized = False
         try:
             await self._call_hook(self._post_shutdown)
         except BaseException as error:
-            if failure is None:
-                failure = error
-            else:
-                logger.error("Post-shutdown hook failed (%s)", type(error).__name__)
+            errors.append(error)
         finally:
             self._started = False
+        failure = _failure(errors)
         if failure is not None:
             raise failure
 
@@ -281,13 +382,22 @@ class Application:
         except BaseException as error:
             if exc is None:
                 raise
+            if isinstance(exc, asyncio.CancelledError):
+                exc.__cause__ = error
             logger.error("Application cleanup failed (%s)", type(error).__name__)
         finally:
             self._context_active = False
 
     def _check_enqueue(self, queue: UpdateQueue, item: _QueueItem) -> None:
         current = asyncio.current_task()
-        finishing = current is self._finishing_handler or current in self._tasks
+        execution = _execution.get()
+        finishing = current in self._tasks or (
+            execution is not None
+            and execution[0] is self
+            and execution[1] in self._stopping_items
+            and not execution[1].finished
+            and current is execution[1].dispatch_task
+        )
         if (
             queue is not self._update_queue
             or not self._queue_open
@@ -334,7 +444,7 @@ class Application:
         Cancellation skips queued work or cancels/awaits the active handler.
         Internal objects can explicitly select user/peer state scopes.
         """
-        if self._processing_task is asyncio.current_task():
+        if self._in_processing():
             raise LifecycleError("Recursive update dispatch is not supported")
         return await self._submit(_QueueItem(update, user_id, peer_id))
 
@@ -353,7 +463,62 @@ class Application:
                 item.task.cancel()
                 with suppress(BaseException):
                     await _await_owned(item.task)
+            elif item.completion is not None and not item.finished:
+                if self._update_queue._remove(item):
+                    self._complete(item, cancelled=True)
             raise
+
+    def _accepted(self, item: _QueueItem) -> None:
+        loop = asyncio.get_running_loop()
+        item.received_at = loop.time()
+        item.completion = loop.create_future()
+        # Admission-only events also retain observed completion for duplicate waiters.
+        item.completion.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception()
+        )
+        self._accepted_items.add(item)
+        if isinstance(item.event, Update) and item.error is None:
+            item.original = self._in_progress.get(item.event.event_id)
+            if item.original is None:
+                self._in_progress[item.event.event_id] = item.completion
+
+    def _complete(
+        self,
+        item: _QueueItem,
+        *,
+        result: bool = False,
+        error: BaseException | None = None,
+        cancelled: bool = False,
+    ) -> None:
+        if item.finished:
+            return
+        if (
+            result
+            and error is None
+            and not cancelled
+            and item.error is None
+            and isinstance(item.event, Update)
+            and self._deduplication_size
+        ):
+            self._seen[item.event.event_id] = None
+            if len(self._seen) > self._deduplication_size:
+                self._seen.popitem(last=False)
+        for future in (item.receipt, item.completion):
+            if future is None or future.done():
+                continue
+            if cancelled:
+                future.cancel()
+            elif error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+        if (
+            isinstance(item.event, Update)
+            and self._in_progress.get(item.event.event_id) is item.completion
+        ):
+            self._in_progress.pop(item.event.event_id)
+        self._accepted_items.discard(item)
+        self._update_queue._finish(item)
 
     async def _consume(self) -> None:
         while True:
@@ -361,30 +526,103 @@ class Application:
                 item = await self._update_queue._get()
             except asyncio.QueueShutDown:
                 return
-            try:
-                if item.cancelled:
-                    continue
-                task = asyncio.create_task(self._dispatch(item), name="vk-event-dispatch")
-                item.task = task
-                self._processing_task = task
-                try:
-                    result = await task
-                except asyncio.CancelledError:
-                    if item.receipt is not None and not item.receipt.done():
-                        item.receipt.cancel()
-                    current = asyncio.current_task()
-                    if current is not None and current.cancelling():
-                        raise
-                except Exception as error:
-                    if item.receipt is not None and not item.receipt.done():
-                        item.receipt.set_exception(error)
+            if item.cancelled:
+                self._complete(item, cancelled=True)
+                continue
+            task = asyncio.create_task(self._process(item), name="vk-event-processing")
+            item.task = task
+            self._processing.add(task)
+
+            def finished(done: asyncio.Task[bool], accepted: _QueueItem = item) -> None:
+                self._processing.discard(done)
+                if done.cancelled():
+                    self._complete(accepted, cancelled=True)
+                elif (error := done.exception()) is not None:
+                    self._complete(accepted, error=error)
                 else:
-                    if item.receipt is not None and not item.receipt.done():
-                        item.receipt.set_result(result)
+                    self._complete(accepted, result=done.result())
+
+            task.add_done_callback(finished)
+            if self.update_processor is None:
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _process(self, item: _QueueItem) -> bool:
+        token = _execution.set((self, item))
+        try:
+            if item.original is not None:
+                await asyncio.shield(item.original)
+                return False
+            called = False
+            dispatch_open = True
+
+            async def dispatch() -> bool:
+                nonlocal called
+                if called or not dispatch_open or item.finished or item.cancelled:
+                    raise LifecycleError("Dispatch must be called once for a live event")
+                called = True
+                self._update_queue._activate(item)
+                dispatch_token = _execution.set((self, item))
+                try:
+                    item.dispatch_task = asyncio.create_task(
+                        self._dispatch(item), name="vk-dispatch"
+                    )
+                    try:
+                        return await asyncio.shield(item.dispatch_task)
+                    except asyncio.CancelledError:
+                        with suppress(BaseException):
+                            await self._cancel_dispatch(item)
+                        raise
                 finally:
-                    self._processing_task = None
+                    _execution.reset(dispatch_token)
+
+            try:
+                if self.update_processor is None:
+                    return await dispatch()
+                event = item.event
+                description = UpdateDispatch(
+                    event=event,
+                    group_id=self.group_id,
+                    user_id=event.user_id if isinstance(event, Update) else item.user_id,
+                    peer_id=event.peer_id if isinstance(event, Update) else item.peer_id,
+                    event_id=event.event_id if isinstance(event, Update) else None,
+                    received_at=item.received_at,
+                )
+                await self.update_processor.process_update(description, dispatch)
+                dispatch_open = False
+                if not called or item.dispatch_task is None or not item.dispatch_task.done():
+                    raise LifecycleError("Processor must await dispatch completion")
+                # Processor cannot acknowledge a failed/cancelled dispatch as success.
+                return item.dispatch_task.result()
+            except Exception as error:
+                task = item.dispatch_task
+                if task is not None and not task.done():
+                    with suppress(BaseException):
+                        await self._cancel_dispatch(item)
+                reported = (
+                    task is not None
+                    and task.done()
+                    and not task.cancelled()
+                    and task.exception() is error
+                )
+                if not reported:
+                    await self._report_error(item, error)
+                raise
             finally:
-                self._update_queue._queue.task_done()
+                dispatch_open = False
+                if item.dispatch_task is not None and not item.dispatch_task.done():
+                    with suppress(BaseException):
+                        await self._cancel_dispatch(item)
+        finally:
+            _execution.reset(token)
+
+    async def _cancel_dispatch(self, item: _QueueItem) -> None:
+        task = item.dispatch_task
+        if task is None:
+            return
+        if not task.done() and not item.dispatch_cancel_requested:
+            item.dispatch_cancel_requested = True
+            task.cancel()
+        await _await_owned(task)
 
     async def _dispatch(self, item: _QueueItem) -> bool:
         if item.error is not None:
@@ -407,10 +645,6 @@ class Application:
         except Exception as error:
             await self._report_error(item, error)
             raise
-        if isinstance(event, Update) and self._deduplication_size:
-            self._seen[event.event_id] = None
-            if len(self._seen) > self._deduplication_size:
-                self._seen.popitem(last=False)
         return True
 
     def create_task[T](
@@ -463,7 +697,10 @@ class Application:
                     break
                 self._polling_waiting = True
                 try:
-                    await self.process_update(update)
+                    if self.update_processor is None:
+                        await self.process_update(update)
+                    else:
+                        await self.update_queue.put(update)
                 except Exception:
                     logger.warning("Skipping failed update in polling mode")
                 finally:
